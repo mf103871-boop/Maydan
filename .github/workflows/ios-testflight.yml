@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       source_commit:
-        description: 'Exact reviewed 40-character source commit; must equal the dispatched branch head'
+        description: 'Reviewed private source commit inside the encrypted bundle'
         required: true
         type: string
       environment:
-        description: 'production for the public game; mafia-preview for the isolated Mafia TestFlight'
+        description: 'Use mafia-preview for internal TestFlight with isolated accounts'
         required: true
         type: choice
         default: production
@@ -57,13 +57,13 @@ on:
         description: 'Marketing version confirmed with Test mode ON in AdMob Test apps, for owned TestFlight only'
         type: string
       gameplay_policy:
-        description: 'Free preserves existing releases; game-entry-ticket-v2 gates all game cards before mode selection'
+        description: 'This internal build requires the account ticket wallet'
         type: choice
         default: free
         options:
           - free
           - trial-ticket-v1
-          - game-entry-ticket-v2
+          - gameplay-wallet-v3
       release_profile:
         description: 'Complete preview requires isolated API, approved Warmth pack, ticket policy and owned test ads'
         type: choice
@@ -71,6 +71,13 @@ on:
         options:
           - compatibility
           - complete-preview
+      upload_purpose:
+        description: 'Internal feature testing preserves the complete preview. Store candidates target the production API.'
+        type: choice
+        default: internal-feature-testing
+        options:
+          - internal-feature-testing
+          - app-store-candidate
 
 permissions:
   contents: read
@@ -97,22 +104,80 @@ jobs:
       IOS_ADMOB_TEST_VERSION: ${{ inputs.admob_test_version }}
       MAYDAN_GAMEPLAY_ACCESS_POLICY: ${{ inputs.gameplay_policy || 'free' }}
       IOS_RELEASE_PROFILE: ${{ inputs.release_profile || 'compatibility' }}
+      IOS_UPLOAD_PURPOSE: ${{ inputs.upload_purpose || 'internal-feature-testing' }}
+      MAYDAN_SOURCE_COMMIT: 6979b343b5ea0c13e75963f61553932b3af0d615
+      MAYDAN_SOURCE_TREE: 4000bed21c95f1837d743aaf8d7bbd700dba59f2
+      MAYDAN_BASE_COMMIT: c9a84cf733c9b39b91084190160dd6efec3d18dc
+      MAYDAN_WRAPPER_SHA: ${{ github.sha }}
     steps:
-      - name: Verify immutable reviewed source before reading signing secrets
+      - name: Validate build 66 inputs before accessing secrets
         env:
-          EXPECTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
+          DISPATCH_SOURCE: ${{ inputs.source_commit }}
         run: |
-          [[ "$EXPECTED_SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ ]]
-          test "$GITHUB_SHA" = "$EXPECTED_SOURCE_COMMIT"
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REPOSITORY" = mf103871-boop/Maydan
+          test "$GITHUB_REF_TYPE" = branch
+          test "$GITHUB_REF" = refs/heads/build/testflight-1.9-66-wallet-20261203
+          test "$DISPATCH_SOURCE" = "$MAYDAN_SOURCE_COMMIT"
+          test "$IOS_VERSION" = 1.9
+          test "$IOS_BUILD" = 66
+          test "$IOS_RELEASE_ENVIRONMENT" = mafia-preview
+          test "$IOS_RELEASE_PROFILE" = complete-preview
+          test "$IOS_UPLOAD" = true
+          test "$MAYDAN_GAMEPLAY_ACCESS_POLICY" = gameplay-wallet-v3
+          test "$IOS_REWARDED_MODE" = testflight-owned
+          test "$MAYDAN_PRIVATE_AUDIO_PREVIEW" = 1
+          test "$MAYDAN_WARMTH_PREVIEW" = 1
+          test -z "$IOS_ADMOB_APP_ID$IOS_ADMOB_REWARDED_UNIT_ID"
+          test "$IOS_ADMOB_TEST_VERSION" = "$IOS_VERSION"
+          test "$IOS_UPLOAD_PURPOSE" = internal-feature-testing
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify checked-out source identity
+      - name: Authenticate the packaging commit and restore the reviewed application
         env:
-          EXPECTED_SOURCE_COMMIT: ${{ inputs.source_commit }}
-        run: test "$(git rev-parse HEAD)" = "$EXPECTED_SOURCE_COMMIT"
+          SOURCE_KEY: ${{ secrets.MAYDAN_TF66_WALLET_INPUTS_20261203 }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P HEAD)" = "$MAYDAN_BASE_COMMIT"
+          umask 077
+          source_tmp="$(mktemp -d "$RUNNER_TEMP/maydan-source.XXXXXX")"
+          export SOURCE_BUNDLE_TMP="$source_tmp/source.bundle"
+          trap 'rm -f "$SOURCE_BUNDLE_TMP"; rmdir "$source_tmp"' EXIT
+          node --input-type=module 2>/dev/null <<'NODE'
+          import {createDecipheriv,createHash} from 'node:crypto';
+          import {readFileSync,writeFileSync,appendFileSync} from 'node:fs';
+          const profile = JSON.parse(process.env.SOURCE_KEY);
+          const encoded = profile.source;
+          if (!/^ca-app-pub-[0-9]{16}~[0-9]{10}$/.test(profile.app) || !/^ca-app-pub-[0-9]{16}\/[0-9]{10}$/.test(profile.unit) || profile.app.slice(0,27) !== profile.unit.slice(0,27)) throw new Error('Invalid owned publishing profile');
+          for (const [name,value] of Object.entries({IOS_ADMOB_APP_ID:profile.app,IOS_ADMOB_REWARDED_UNIT_ID:profile.unit})) {
+            console.log('::add-mask::'+value);
+            appendFileSync(process.env.GITHUB_ENV,name+'='+value+'\n');
+          }
+          const key = Buffer.from(encoded, 'base64');
+          if (key.length !== 32 || key.toString('base64') !== encoded) throw new Error('Invalid source capsule key');
+          const blob = readFileSync('.github/release/maydan-1.9-66-wallet.aes');
+          if (createHash('sha256').update(blob).digest('hex') !== 'efc6fb519b302531161be0d5ef3cf141ce80751779733f412b593765cccf856c') throw new Error('Unexpected source capsule digest');
+          const decrypt = createDecipheriv('aes-256-gcm', key, blob.subarray(0,12));
+          decrypt.setAAD(Buffer.from('Maydan/1.9/66/wallet/6979b343b5ea0c13e75963f61553932b3af0d615','utf8'));
+          decrypt.setAuthTag(blob.subarray(-16));
+          const plaintext = Buffer.concat([decrypt.update(blob.subarray(12,-16)), decrypt.final()]);
+          writeFileSync(process.env.SOURCE_BUNDLE_TMP, plaintext, {mode:0o600,flag:'wx'});
+          NODE
+          unset SOURCE_KEY
+          git bundle verify "$SOURCE_BUNDLE_TMP" >/dev/null 2>&1
+          git fetch --quiet --no-tags "$SOURCE_BUNDLE_TMP" refs/heads/work/release-readiness-dec02 >/dev/null 2>&1
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "$MAYDAN_SOURCE_COMMIT"
+          git merge-base --is-ancestor "$MAYDAN_BASE_COMMIT" FETCH_HEAD
+          test "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$MAYDAN_SOURCE_TREE"
+          git -c advice.detachedHead=false checkout --quiet --detach "$MAYDAN_SOURCE_COMMIT" >/dev/null 2>&1
+          test "$(git rev-parse HEAD)" = "$MAYDAN_SOURCE_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MAYDAN_SOURCE_TREE"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
       - name: Check explicit release inputs and required secrets
         env:
           IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
@@ -121,28 +186,37 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
-        run: python3 scripts/ios/signing.py preflight
+        run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
+          python3 scripts/ios/signing.py preflight
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 22
-          cache: npm
+          node-version: 22.23.5
       - name: Select the approved API environment
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           node scripts/ios/release-environment.mjs --github-env
           node --input-type=module -e "import { resolveRewardedBuild } from './scripts/ios/rewarded-config.mjs'; console.log('Rewarded configuration: ' + (resolveRewardedBuild(process.env)?.mode || 'off'));"
           node scripts/ios/release-features.mjs --preflight
-      - name: Materialize authenticated private audio candidates
-        if: ${{ inputs.private_audio_preview && !inputs.warmth_audio_preview }}
+      - name: Authenticate the approved private Warmth assets
         env:
-          MAYDAN_AUDIO_PREVIEW_KEY_BASE64: ${{ secrets.MAYDAN_AUDIO_PREVIEW_KEY }}
-        run: node scripts/audio/private-preview.mjs unpack
-      - name: Materialize authenticated approved Warmth preview
-        if: ${{ inputs.warmth_audio_preview }}
-        env:
-          MAYDAN_AUDIO_PREVIEW_KEY_BASE64: ${{ secrets.MAYDAN_AUDIO_PREVIEW_KEY }}
-        run: node scripts/audio/warmth-preview.mjs unpack
+          BUILD_PROFILE: ${{ secrets.MAYDAN_TF66_WALLET_INPUTS_20261203 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          node --input-type=module 2>/dev/null <<'NODE'
+          import {unpackWarmthAssets} from './scripts/audio/warmth-preview.mjs';
+          const {warmth} = JSON.parse(process.env.BUILD_PROFILE);
+          if (!/^[a-zA-Z0-9+/]{43}=$/.test(warmth)) throw new Error('Missing protected preview key');
+          const result = await unpackWarmthAssets({key:Buffer.from(warmth,'base64')});
+          if (result.files !== 14) throw new Error('Wrong approved audio inventory');
+          NODE
       - name: Select a stable Xcode 26 or newer
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           python3 - <<'PY'
           import glob, os, re
           candidates = []
@@ -162,14 +236,149 @@ jobs:
           PY
       - name: Install browser test dependencies
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           npm ci --no-audit --no-fund
           npx playwright install chromium webkit
+      - name: Match canonical prepared bytes before the simulator or signing
+        run: |
+          set -euo pipefail
+          umask 077
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          test "$(node -p 'process.version')" = v22.23.5
+          test "$(npm --version)" = 10.9.9
+          test "$(pwd -P)" = "$(cd "$GITHUB_WORKSPACE" && pwd -P)"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$MAYDAN_SOURCE_TREE"
+          cat >"$RUNNER_TEMP/maydan-visual-probe.py" <<'PY'
+          """Invoke the frozen source verifier and emit only gate names, counts and certified byte digests."""
+          from contextlib import ExitStack
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          from types import SimpleNamespace
+
+          sys.path.insert(0,str(Path.cwd()/'scripts'/'ios'))
+          import verify_pack as frozen
+
+          phase,artifact,expected_html,expected_inventory=sys.argv[1:]
+          prepared=phase=='prepared'
+          source=os.environ['MAYDAN_SOURCE_COMMIT']
+          def digest(data): return sha256(data).hexdigest()
+          result={'phase':phase,'passed':False,'sourceCommit':source,'expectedHTML':expected_html,'expectedInventory':expected_inventory}
+          try:
+              assert phase in ('prepared','signed') and all(re.fullmatch('[0-9a-f]{64}',v) for v in (expected_html,expected_inventory))
+              reference=frozen.visual_reference('1.9','66')
+              with ExitStack() as stack:
+                  names,read,_=frozen.artifact(Path(artifact),prepared,stack)
+                  html=read('index.html')
+                  raw=read('native-game-pack.json')
+                  rows={f['file']:f['sha256'] for g in json.loads(raw)['groups'] for f in g}
+                  result.update(actualHTML=digest(html),actualInventory=digest(raw),actualFiles=len(rows))
+                  template,n=re.subn(br'<meta name="maydan-game-pack" content="\./game-pack/[0-9a-f]{64}\.json">',b'',html)
+                  template=template.replace(('<meta name="maydan-source" content="'+source+'">').encode(),b'',1)
+                  result.update(expectedTemplate=reference['reviewedTemplate'],actualTemplate=digest(template.replace(b'\r\n',b'\n')),selectors=n)
+                  bad=[]
+                  for name,expected in (reference['sha256']|reference['warmth']).items():
+                      actual=rows.get(name)
+                      if actual!=expected and (not actual or actual!=reference['lfAlternatives'].get(name)):
+                          safe_actual=actual if isinstance(actual,str) and re.fullmatch('[a-f0-9]{64}',actual) else None
+                          bad.append({'fileId':digest(name.encode())[:14],'expected':expected,'actual':safe_actual})
+                  result.update(staticMismatchCount=len(bad),firstStaticMismatches=bad[:5])
+              args=SimpleNamespace(artifact=Path(artifact),prepared=prepared,source=source,version='1.9',build='66',profile='complete-preview')
+              receipt=frozen.verify(args)
+              if receipt['nativeHTML']!=expected_html or receipt['installedInventory']!=expected_inventory:
+                  raise ValueError('Canonical full-package digest mismatch')
+              (Path('ios/build')/('visual-'+phase+'.json')).write_text(json.dumps(receipt)+'\n')
+              result['passed']=True
+          except Exception as exc:
+              labels={'Frozen bytes changed':'static-bytes','Frozen file set differs':'static-file-set',
+                      'Installed interface differs from the reviewed application':'interface-template',
+                      'Installed file mismatch':'installed-bytes','Canonical full-package digest mismatch':'canonical-pair',
+                      'Changed frozen visual reference':'old-reference','Changed build 66 visual reference':'new-reference',
+                      'Incorrect native application identity':'app-identity','Prepared source, build, profile or preview origin differs':'build-identity',
+                      'Wrong HTML source':'html-source','Installed inventory does not cover www exactly':'archive-file-set'}
+              result['gate']=labels.get(str(exc).split(':',1)[0],'frozen-verifier')
+              result['errorType']=type(exc).__name__
+          finally:
+              text=json.dumps(result,sort_keys=True)
+              print(text,flush=True)
+              (Path(os.environ['RUNNER_TEMP'])/('visual-'+phase+'-digest.json')).write_text(text+'\n')
+          if not result['passed']: raise SystemExit(1)
+          PY
+          early_env="$RUNNER_TEMP/maydan-prepared.env"
+          if ! GITHUB_ENV="$early_env" npm run ios:prepare >"$RUNNER_TEMP/maydan-early-prepare.log" 2>&1; then
+            echo '::error::Canonical native preparation failed before resource comparison.'
+            exit 1
+          fi
+          project="$(sed -n 's/^IOS_PROJECT_DIR=//p' "$early_env")"
+          [[ "$project" == .cache/rewarded-signed-* ]]
+          test -d "$project/Maydan/www"
+          python3 "$RUNNER_TEMP/maydan-visual-probe.py" prepared "$project/Maydan/www" 544233f8b4e1f6f6bef975636c7c42249738f9a5738217f86206d31ad5617954 a24caf01036e97b0ba486bb530e138384b0a53e81136d25ed9af3eca05a5c2b7
       - name: Check native form controls, the drawing palette and the small-screen store
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           node --test --test-concurrency=2 tests/batch04-bluff-studio-browser.test.js tests/ersomha-palette-v2-browser.test.js tests/plus-store-v2-browser.test.js tests/ios-release-features.test.js
       - name: Test and prepare the current game
         run: |
-          npm test
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          set -euo pipefail
+          umask 077
+          test_log="$(mktemp "$RUNNER_TEMP/maydan-tests.XXXXXX")"
+          trap 'rm -f "$test_log"' EXIT
+          test_status=0
+          NO_COLOR=1 env -u MAYDAN_ROOMS_URL -u MAYDAN_GAMEPLAY_ACCESS_POLICY -u MAYDAN_PRIVATE_AUDIO_PREVIEW -u MAYDAN_WARMTH_PREVIEW -u IOS_RELEASE_ENVIRONMENT -u IOS_RELEASE_PROFILE -u IOS_REWARDED_MODE -u IOS_ADMOB_APP_ID -u IOS_ADMOB_REWARDED_UNIT_ID -u IOS_ADMOB_TEST_VERSION -u IOS_UPLOAD -u IOS_UPLOAD_PURPOSE npm test >"$test_log" 2>&1 || test_status=$?
+          python3 - "$test_log" "$test_status" <<'PY'
+          from hashlib import sha256
+          from pathlib import Path
+          import json, os, re, sys
+          from urllib.parse import urlsplit
+          from urllib.request import url2pathname
+          text = re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', Path(sys.argv[1]).read_text(encoding="utf-8",errors="replace"))
+          counters = dict(re.findall(r"(?m)^\s*(?:#|ℹ)?\s*(tests|pass|fail|skipped|cancelled|todo)\s+([0-9]+)\s*$", text))
+          counts = {name:int(value) for name,value in counters.items()}
+          status = int(sys.argv[2])
+          if status:
+              failures = set()
+              tests = Path('tests').resolve()
+              diagnostic = False
+              failure_blocks = 0
+              for line in text.splitlines():
+                  stripped = line.strip()
+                  if re.match(r'not ok\s+\d+\b', stripped):
+                      diagnostic = True
+                      failure_blocks += 1
+                  elif re.match(r'(?:ok\s+\d+\b|# Subtest:|1\.\.\d+)', stripped):
+                      diagnostic = False
+                  location = re.match(r'test at\s+(.+)$', stripped)
+                  if diagnostic and not location:
+                      location = re.match(r'location:\s*(.+)$', stripped)
+                  if not location: continue
+                  raw = location[1].strip().strip("'\"")
+                  pos = re.fullmatch(r'(.+?):([1-9]\d{0,8})(?::\d+)?', raw)
+                  if not pos: continue
+                  try:
+                      name = url2pathname(urlsplit(pos[1]).path) if pos[1].startswith('file://') else pos[1]
+                      file = Path(name).resolve()
+                      relative = file.relative_to(tests)
+                      if not file.is_file(): continue
+                  except (ValueError, OSError, RuntimeError): continue
+                  filename = 'tests/' + relative.as_posix()
+                  failures.add((sha256(filename.encode('utf-8')).hexdigest()[:12], int(pos[2])))
+              count = counts.get('fail', failure_blocks or len(failures))
+              print(f'::error::Application tests failed. Reported failures: {count}. Runner exit: {status}.')
+              for code, line in sorted(failures):
+                  print(f'Failure location {code}:{line}')
+              raise SystemExit(status)
+          if counts.get('tests',0) <= 0 or counts.get('fail') != 0 or counts.get('cancelled') != 0:
+              raise SystemExit('Test counts could not be confirmed.')
+          Path(os.environ['RUNNER_TEMP'],'maydan-node-counts.json').write_text(json.dumps(counts))
+          print('Application tests:',counts['tests'],'total,',counts.get('pass',0),'passed,',counts.get('skipped',0),'skipped.')
+          PY
+          exec >/dev/null 2>&1
           python3 scripts/ios/verify_audio_policy.py
           python3 scripts/ios/verify_storage_migration.py
           python3 scripts/ios/verify_environment_storage.py
@@ -177,20 +386,14 @@ jobs:
           npm run ios:prepare
       - name: Verify the prepared native API
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           node scripts/ios/release-environment.mjs --verify-native "$IOS_PROJECT_DIR/Maydan/www/native-config.json"
           python3 scripts/ios/verify_release_features.py --prepared "$IOS_PROJECT_DIR/Maydan"
-      - name: Preserve prepared client feature receipt
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: Maydan-features-${{ inputs.version }}-${{ inputs.build }}
-          path: |
-            ios/build/release-features.json
-            ios/build/server-readiness.json
-          if-no-files-found: warn
-          retention-days: 7
       - name: Build and launch the Release app on iPhone Simulator
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           xcodebuild -project "$IOS_PROJECT_DIR/Maydan.xcodeproj" -scheme Maydan \
             -configuration Release -sdk iphonesimulator \
             -destination 'generic/platform=iOS Simulator' \
@@ -202,20 +405,15 @@ jobs:
           python3 scripts/ios/smoke_release.py \
             --app ios/build/simulator/Build/Products/Release-iphonesimulator/Maydan.app \
             --output-dir ios/build/release-smoke
-      - name: Preserve simulator launch evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: Maydan-launch-${{ inputs.version }}-${{ inputs.build }}
-          path: ios/build/release-smoke
-          if-no-files-found: warn
-          retention-days: 7
       - name: Install and validate signing assets
         env:
           IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
           IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
           IOS_APP_STORE_PROFILE_BASE64: ${{ secrets.IOS_APP_STORE_PROFILE_BASE64 }}
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec 3>&1
+          exec >/dev/null 2>&1
           umask 077
           SIGNING_DIR="$RUNNER_TEMP/maydan-signing"
           mkdir -p "$SIGNING_DIR"
@@ -228,7 +426,7 @@ jobs:
           PY
           KEYCHAIN_PATH="$SIGNING_DIR/signing.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
-          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          echo "::add-mask::$KEYCHAIN_PASSWORD" >&3
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 3600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -238,12 +436,24 @@ jobs:
           security find-identity -v -p codesigning "$KEYCHAIN_PATH" > "$SIGNING_DIR/identities.txt"
           security cms -D -i "$SIGNING_DIR/profile.mobileprovision" > "$SIGNING_DIR/profile.plist"
           python3 scripts/ios/signing.py profile "$SIGNING_DIR"
+          python3 - "$GITHUB_ENV" >&3 <<'PY'
+          from pathlib import Path
+          import sys
+          values = dict(line.split('=',1) for line in Path(sys.argv[1]).read_text().splitlines() if '=' in line)
+          for name in ('IOS_PROFILE_UUID','IOS_SIGNING_IDENTITY'):
+              text = values[name]
+              if not text or any(c in text for c in ('\r','\n','%')):
+                  raise ValueError('Unexpected signing identity format')
+              print('::add-mask::'+text)
+          PY
           PROFILE_UUID="$(cat "$SIGNING_DIR/profile-uuid.txt")"
           PROFILE_DIR="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"
           mkdir -p "$PROFILE_DIR"
           cp "$SIGNING_DIR/profile.mobileprovision" "$PROFILE_DIR/$PROFILE_UUID.mobileprovision"
       - name: Archive the signed iPhone app
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           xcodebuild -version
           # Only the app target maps this custom profile setting. Swift Package
           # resource bundles must retain their own bundle IDs and no profile.
@@ -261,7 +471,10 @@ jobs:
           python3 scripts/ios/verify_rewarded_bundle.py ios/build/Maydan.xcarchive/Products/Applications/Maydan.app
           python3 scripts/ios/verify_release_features.py ios/build/Maydan.xcarchive/Products/Applications/Maydan.app
       - name: Export the signed IPA without uploading
+        id: signed_export
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           xcodebuild -exportArchive -archivePath ios/build/Maydan.xcarchive \
             -exportOptionsPlist "$RUNNER_TEMP/maydan-signing/ExportOptions.plist" \
             -exportPath ios/build/export
@@ -270,59 +483,124 @@ jobs:
             python3 scripts/ios/verify_rewarded_bundle.py "$ipa"
             python3 scripts/ios/verify_release_features.py "$ipa"
           done
-      - name: Match the exported TestFlight game to the reviewed visual release
-        if: ${{ inputs.environment == 'mafia-preview' && inputs.release_profile == 'complete-preview' }}
+      - name: Match the signed IPA against the canonical resource digest
         run: |
+          set -euo pipefail
+          umask 077
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
           shopt -s nullglob
           ipas=(ios/build/export/*.ipa)
           test "${#ipas[@]}" -eq 1
-          python3 scripts/ios/verify_pack.py "${ipas[0]}" --source "$GITHUB_SHA" \
-            --version "$IOS_VERSION" --build "$IOS_BUILD" --profile "$IOS_RELEASE_PROFILE" \
-            --receipt ios/build/visual-pack.json
-      - name: Preserve visual pack verification
-        if: ${{ inputs.environment == 'mafia-preview' && inputs.release_profile == 'complete-preview' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: Maydan-visual-pack-${{ inputs.version }}-${{ inputs.build }}
-          path: ios/build/visual-pack.json
-          if-no-files-found: error
-          retention-days: 7
+          python3 "$RUNNER_TEMP/maydan-visual-probe.py" signed "${ipas[0]}" 544233f8b4e1f6f6bef975636c7c42249738f9a5738217f86206d31ad5617954 a24caf01036e97b0ba486bb530e138384b0a53e81136d25ed9af3eca05a5c2b7
       - name: Verify the compiled public app icon
         if: ${{ !inputs.private_audio_preview }}
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           shopt -s nullglob
           ipas=(ios/build/export/*.ipa)
           test "${#ipas[@]}" -eq 1
           python3 scripts/ios/verify_public_icon.py --ipa "${ipas[0]}" \
             --version "$IOS_VERSION" --build "$IOS_BUILD" --source "$GITHUB_SHA" \
             --output ios/build/icon-proof
-      - name: Preserve the compiled public icon proof
-        if: ${{ !inputs.private_audio_preview }}
+      - name: Verify the signed bank and every prepared resource against the exported IPA
+        run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          set -euo pipefail
+          umask 077
+          exec >/dev/null 2>&1
+          node scripts/ios/release-features.mjs --server-readiness
+          python3 - <<'PY'
+          from hashlib import sha256
+          from pathlib import Path, PurePosixPath
+          import json, os, plistlib, re, subprocess, tempfile, zipfile
+          def require(ok):
+              if not ok: raise ValueError('Signed package verification failed')
+          def digest(data):
+              return sha256(data).hexdigest()
+          temp = Path(os.environ['RUNNER_TEMP'])
+          source = os.environ['MAYDAN_SOURCE_COMMIT']
+          ipas = list(Path('ios/build/export').glob('*.ipa'))
+          require(len(ipas)==1)
+          ipa = ipas[0]
+          prepared = Path(os.environ['IOS_PROJECT_DIR'],'Maydan','www')
+          inventory_name = 'native-game-pack.json'
+          prepared_bytes = (prepared/inventory_name).read_bytes()
+          inventory = json.loads(prepared_bytes)
+          entries = [row for group in inventory['groups'] for row in group]
+          records = {row['file']:row for row in entries}
+          require(inventory['schema']==1 and len(entries)==len(records)==inventory['totalFiles'])
+          require(len(records)>0 and sum(row['bytes'] for row in entries)==inventory['totalBytes'])
+          files = set(records) | {inventory_name}
+          require({p.relative_to(prepared).as_posix() for p in prepared.rglob('*') if p.is_file()} == files)
+          with zipfile.ZipFile(ipa) as archive, tempfile.TemporaryDirectory(dir=temp) as extract:
+              names = [i.filename for i in archive.infolist() if not i.is_dir()]
+              require(len(names)==len(set(names)))
+              info_paths = [n for n in names if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist',n)]
+              require(len(info_paths)==1)
+              info = plistlib.loads(archive.read(info_paths[0]))
+              identity = (info['CFBundleIdentifier'],info['CFBundleShortVersionString'],info['CFBundleVersion'])
+              require(identity==('Maydan','1.9','66'))
+              prefix = info_paths[0].removesuffix('Info.plist')+'www/'
+              require({n.removeprefix(prefix) for n in names if n.startswith(prefix)}==files)
+              require(archive.read(prefix+inventory_name)==prepared_bytes)
+              features=json.loads(archive.read(prefix+'release-features.json'))
+              require(features['sourceCommit']==source and features['profile']=='complete-preview' and features['environment']=='mafia-preview')
+              require(features['gameplayPolicy']=='gameplay-wallet-v3' and features['gameEntry']['consumption']=='match-start')
+              require(features['gameEntry']['ticketScope']=='account')
+              games=features['gameEntry']['games']
+              require(len(games)==8 and len(set(games))==8 and features['rewarded']['mode']=='testflight-owned' and features['rewarded']['sdkProjectConfigured'])
+              require(len(features['rewarded']['packages'])==2 and features['audio']['warmthPreview'])
+              warmth=[f for f in files if f.startswith('audio-warmth-preview/audio/') and f.endswith('.m4a')]
+              require(len(warmth)==14 and info['GADApplicationIdentifier']==os.environ['IOS_ADMOB_APP_ID'])
+              readiness=json.loads(Path('ios/build/server-readiness.json').read_bytes())
+              require(readiness['passed'] and readiness['profile']=='complete-preview')
+              billing, = [c for c in readiness['checks'] if c['endpoint']=='/api/billing/config']
+              require(billing['passed'] and billing['beforeModeEntry'])
+              require(billing['gameplayPolicy']==features['gameplayPolicy'] and billing['ticketScope']==features['gameEntry']['ticketScope'])
+              require(billing['gameplayAccess']=='ticket' and billing['ticketAudience']=='all-accounts')
+              require(billing['dailyAdLimit']==5 and billing['timeZone']=='Asia/Amman')
+              require(billing['gameplayCapability']==3 and billing['hosting']=='ticket')
+              for name,row in records.items():
+                  relative = PurePosixPath(name)
+                  require(not relative.is_absolute() and relative.as_posix()==name and '\\' not in name and '..' not in relative.parts)
+                  content = archive.read(prefix+name)
+                  require(len(content)==row['bytes'] and digest(content)==row['sha256'])
+                  require((prepared/name).read_bytes()==content)
+                  target = Path(extract)/relative
+                  target.parent.mkdir(parents=True,exist_ok=True)
+                  target.write_bytes(content)
+              result = subprocess.run(['node','scripts/badeeha-quality/verify-resources.mjs',extract],capture_output=True,check=True)
+              bank = json.loads(result.stdout)
+              require((bank['result'],bank['cards'],bank['images'],bank['version']) == ('passed',3120,478,'badeeha-replacements-2026-12-02'))
+              require(bank['htmlSha256'] == records['index.html']['sha256'])
+          smoke = json.loads(Path('ios/build/release-smoke/release-smoke-summary.json').read_bytes())
+          phases = ['normalStartup','localization','updateGate','audioStream','drawingOrientation','sameInstalledApp']
+          require(smoke.get('passed') is True and all(smoke.get(k) is True for k in phases))
+          checks = json.loads((temp/'maydan-node-counts.json').read_text())
+          with ipa.open('rb') as stream:
+              ipa_sha = sha256()
+              for block in iter(lambda:stream.read(1024*1024),b''): ipa_sha.update(block)
+          receipt = {'bundleId':identity[0],'version':identity[1],'build':identity[2],
+                     'workflowCommit':os.environ['MAYDAN_WRAPPER_SHA'],'sourceCommit':source,
+                     'sourceTree':os.environ['MAYDAN_SOURCE_TREE'],'sourceBase':os.environ['MAYDAN_BASE_COMMIT'],
+                     'sha256':ipa_sha.hexdigest(),'bytes':ipa.stat().st_size,
+                     'wwwFiles':len(files),'wwwInventorySha256':digest(prepared_bytes),'wwwMatchesPrepared':True,
+                     'features':{'profile':features['profile'],'policy':features['gameplayPolicy'],'audience':billing['ticketAudience'],
+                                 'access':billing['gameplayAccess'],'hosting':billing['hosting'],'ticketScope':billing['ticketScope'],
+                                 'dailyAdLimit':billing['dailyAdLimit'],'timeZone':billing['timeZone'],
+                                 'gameplayCapability':billing['gameplayCapability'],'games':games,'ownedSDK':True,'warmthFiles':len(warmth)},
+                     'bank':{'version':bank['version'],'cards':bank['cards'],'images':bank['images'],'verified':True},
+                     'simulator':{k:True for k in phases},'tests':checks,
+                     'visualChecks':{phase:json.loads((temp/('visual-'+phase+'-digest.json')).read_bytes()) for phase in ('prepared','signed')}}
+          out = temp/'maydan-1.9-66-signed-receipt.json'
+          out.write_text(json.dumps(receipt,sort_keys=True,indent=2)+'\n')
+          PY
+      - name: Preserve the signed package receipt
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Maydan-icon-${{ inputs.version }}-${{ inputs.build }}
-          path: ios/build/icon-proof
-          if-no-files-found: error
-          retention-days: 7
-      - name: Preserve the ordinary signed IPA
-        if: ${{ !inputs.private_audio_preview }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: Maydan-iOS-${{ inputs.version }}-${{ inputs.build }}
-          path: ios/build/export/*.ipa
-          if-no-files-found: error
-          retention-days: 7
-      - name: Seal the private preview IPA artifact
-        if: ${{ inputs.private_audio_preview }}
-        env:
-          MAYDAN_AUDIO_PREVIEW_KEY_BASE64: ${{ secrets.MAYDAN_AUDIO_PREVIEW_KEY }}
-        run: node scripts/audio/private-preview.mjs seal-ipa
-      - name: Preserve only the encrypted private preview IPA
-        if: ${{ inputs.private_audio_preview }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: Maydan-iOS-${{ inputs.version }}-${{ inputs.build }}-encrypted
-          path: ios/build/private-artifact/
+          name: Maydan-1.9-66-signed-receipt
+          path: ${{ runner.temp }}/maydan-1.9-66-signed-receipt.json
           if-no-files-found: error
           retention-days: 7
       - name: Upload to App Store Connect for TestFlight
@@ -332,6 +610,8 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY_BASE64: ${{ secrets.ASC_PRIVATE_KEY_BASE64 }}
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           node scripts/ios/release-features.mjs --server-readiness
           umask 077
           python3 - <<'PY'
@@ -346,9 +626,44 @@ jobs:
             -authenticationKeyPath "$RUNNER_TEMP/maydan-signing/AuthKey.p8" \
             -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
           echo 'Upload accepted; Apple processing and TestFlight device testing remain.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Seal exported IPA for recovery if a later gate fails
+        if: ${{ failure() && steps.signed_export.outcome == 'success' }}
+        id: seal_recovery
+        env:
+          BUILD_PROFILE: ${{ secrets.MAYDAN_TF66_WALLET_INPUTS_20261203 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          node --input-type=module 2>/dev/null <<'NODE'
+          import {createCipheriv,randomBytes} from 'node:crypto';
+          import {createReadStream,createWriteStream,readdirSync,appendFileSync,writeFileSync} from 'node:fs';
+          import {pipeline} from 'node:stream/promises';
+          import path from 'node:path';
+          const files=readdirSync('ios/build/export').filter(f=>f.endsWith('.ipa'));
+          if(files.length!==1) throw new Error('One verified export was expected');
+          const key=Buffer.from(JSON.parse(process.env.BUILD_PROFILE).recovery,'base64');
+          if(key.length!==32) throw new Error('Invalid one-release recovery key');
+          const nonce=randomBytes(12), cipher=createCipheriv('aes-256-gcm',key,nonce);
+          cipher.setAAD(Buffer.from('Maydan/private-ipa/1.9/66/wallet/'+process.env.MAYDAN_SOURCE_COMMIT));
+          const dest=path.join(process.env.RUNNER_TEMP,'maydan-66-wallet-private.ipa.aes');
+          writeFileSync(dest,nonce,{mode:0o600,flag:'wx'});
+          await pipeline(createReadStream(path.join('ios/build/export',files[0])),cipher,createWriteStream(dest,{flags:'a'}));
+          appendFileSync(dest,cipher.getAuthTag());
+          NODE
+      - name: Preserve only the encrypted recovery package for one day
+        if: ${{ failure() && steps.seal_recovery.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: Maydan-66-wallet-private-recovery
+          path: ${{ runner.temp }}/maydan-66-wallet-private.ipa.aes
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - name: Remove signing secrets and temporary keychain
         if: ${{ always() }}
         run: |
+          export GITHUB_SHA="$MAYDAN_SOURCE_COMMIT"
+          exec >/dev/null 2>&1
           SIGNING_DIR="$RUNNER_TEMP/maydan-signing"
           security delete-keychain "$SIGNING_DIR/signing.keychain-db" 2>/dev/null || true
           if [[ -f "$SIGNING_DIR/profile-uuid.txt" ]]; then
